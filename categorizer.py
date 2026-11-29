@@ -227,7 +227,9 @@ def _fuzzy_rule(key, rules):
 
 log = logging.getLogger(__name__)
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-GEMINI_TIMEOUT = 10   # x2 with the retry: stays inside gunicorn's 30s
+GEMINI_TIMEOUT = 12     # per attempt; free-tier Flash can be slow under load
+GEMINI_DEADLINE = 24    # whole call incl. retries: stays inside gunicorn's 30s
+GEMINI_ATTEMPTS = 3
 last_llm_error = None   # shown on /ai-status so failures aren't silent
 
 
@@ -244,13 +246,13 @@ def _version_key(name):
     return (0 if "preview" in name else 1, nums)
 
 
-def list_flash_models():
+def list_flash_models(timeout=5):
     """Flash models this key can call generateContent on, best first."""
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         return []
     req = urllib.request.Request(GEMINI_LIST_URL, headers={"x-goog-api-key": api_key})
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         models = json.load(resp).get("models", [])
     names = [m["name"].split("/", 1)[-1] for m in models
              if "generateContent" in m.get("supportedGenerationMethods", [])]
@@ -274,11 +276,35 @@ def gemini_model():
     return _resolved_model
 
 
+def _after_overload(model, overloaded, deadline):
+    """Model to use for the next attempt after 429/5xx/timeout on `model`.
+
+    Overload is per model, so move to the next-best Flash model the key can
+    use. With GEMINI_MODEL pinned (or nothing else left) retry the same one
+    after a short pause."""
+    overloaded.add(model)
+    if not os.environ.get("GEMINI_MODEL"):
+        list_timeout = min(5, deadline - time.monotonic() - 1)
+        if list_timeout >= 1:
+            try:
+                for name in list_flash_models(timeout=list_timeout):
+                    if name not in overloaded:
+                        return name
+            except Exception as e:
+                log.warning("Listing Gemini models failed: %s", e)
+        if GEMINI_FALLBACK_MODEL not in overloaded:
+            return GEMINI_FALLBACK_MODEL
+    time.sleep(max(0, min(2, deadline - time.monotonic() - GEMINI_TIMEOUT)))
+    return model
+
+
 def _gemini_json(prompt, schema):
     """POST a prompt to Gemini and return the parsed JSON reply, or None.
 
-    Retries once on 429/5xx, on a retired model (404, picks another) and
-    when the model rejects the thinking budget; every failure is logged (never the key) and
+    Up to GEMINI_ATTEMPTS tries within GEMINI_DEADLINE seconds. On 429/5xx or
+    a timeout it switches to the next-best Flash model (see _after_overload);
+    on a retired model (404) it picks another; when the model rejects the
+    thinking budget it drops it. Every failure is logged (never the key) and
     remembered in last_llm_error."""
     global last_llm_error, _resolved_model
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -287,14 +313,20 @@ def _gemini_json(prompt, schema):
         return None
     config = {"responseMimeType": "application/json", "responseSchema": schema,
               "thinkingConfig": {"thinkingBudget": 0}}
-    for attempt in (1, 2):
+    deadline = time.monotonic() + GEMINI_DEADLINE
+    model, overloaded = gemini_model(), set()
+    for attempt in range(1, GEMINI_ATTEMPTS + 1):
+        timeout = min(GEMINI_TIMEOUT, deadline - time.monotonic())
+        if timeout < 1:
+            break
         body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
                            "generationConfig": config}).encode()
         req = urllib.request.Request(
-            GEMINI_URL.format(model=gemini_model()), data=body,
+            GEMINI_URL.format(model=model), data=body,
             headers={"Content-Type": "application/json", "x-goog-api-key": api_key})
+        more = attempt < GEMINI_ATTEMPTS
         try:
-            with urllib.request.urlopen(req, timeout=GEMINI_TIMEOUT) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.load(resp)
             text = data["candidates"][0]["content"]["parts"][0]["text"]
             last_llm_error = None
@@ -302,21 +334,30 @@ def _gemini_json(prompt, schema):
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "replace")[:1000]
             last_llm_error = f"HTTP {e.code}: {api_error_message(detail)}"
-            if attempt == 1:
+            if more:
                 if e.code == 429 or e.code >= 500:
-                    time.sleep(2)
+                    log.info("Gemini %s on %s, trying another", e.code, model)
+                    model = _after_overload(model, overloaded, deadline)
                     continue
                 if e.code == 404 and not os.environ.get("GEMINI_MODEL"):
-                    _retired_models.add(gemini_model())   # retired: pick another
+                    _retired_models.add(model)   # retired: pick another
                     _resolved_model = None
+                    model = gemini_model()
                     continue
-                if e.code == 400 and "thinking" in detail.lower():
-                    config.pop("thinkingConfig")   # model doesn't take a budget
+                if e.code == 400 and "thinking" in detail.lower() and "thinkingConfig" in config:
+                    del config["thinkingConfig"]   # model doesn't take a budget
                     continue
+        except (TimeoutError, urllib.error.URLError) as e:   # slow or unreachable
+            last_llm_error = f"{type(e).__name__}: {e}"
+            if more:
+                log.info("Gemini timed out/unreachable on %s, trying another", model)
+                model = _after_overload(model, overloaded, deadline)
+                continue
         except Exception as e:
             last_llm_error = f"{type(e).__name__}: {e}"
-        log.warning("Gemini call failed: %s", last_llm_error)
-        return None
+        break
+    log.warning("Gemini call failed: %s", last_llm_error)
+    return None
 
 
 def api_error_message(detail):

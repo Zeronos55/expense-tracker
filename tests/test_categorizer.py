@@ -85,7 +85,7 @@ def test_gemini_http_error_is_recorded_not_raised(monkeypatch):
         raise urllib.error.HTTPError(req.full_url, 429, "Too Many", {}, io.BytesIO(b'{"error":"quota"}'))
     monkeypatch.setattr(categorizer.urllib.request, "urlopen", boom)
     assert llm_parse_receipt("x", CATS) is None
-    assert len(calls) == 2                       # retried once
+    assert len(calls) == categorizer.GEMINI_ATTEMPTS   # retried, pinned model
     assert "HTTP 429" in categorizer.last_llm_error
 
 def test_missing_key_is_reported(monkeypatch):
@@ -143,6 +143,98 @@ def test_retired_model_404_picks_another(monkeypatch):
     assert out["merchant"] == "Luckin Coffee"
     assert "gemini-2.5-flash:" in called[-1]
     assert categorizer.gemini_model() == "gemini-2.5-flash"
+
+RECEIPT_OK = {"merchant": "Luckin Coffee", "amount": 12.9,
+              "date": "01/10/2026", "category": "Food & Dining"}
+
+def _overload(url, code=503):
+    return urllib.error.HTTPError(url, code, "Unavailable", {}, io.BytesIO(
+        b'{"error": {"message": "This model is currently experiencing high demand."}}'))
+
+def test_overloaded_model_falls_back_to_next_flash(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr(categorizer.time, "sleep", lambda s: None)
+    monkeypatch.setattr(categorizer, "_resolved_model", "gemini-3-flash")
+    called = []
+    def fake(req, timeout):
+        url = req.full_url
+        if url.endswith("/models?pageSize=1000"):
+            return _Resp(json.dumps(MODEL_LIST).encode())
+        called.append(url)
+        if "gemini-3-flash:" in url:
+            raise _overload(url)
+        return _gemini_reply(RECEIPT_OK)
+    monkeypatch.setattr(categorizer.urllib.request, "urlopen", fake)
+    assert llm_parse_receipt("x", CATS)["merchant"] == "Luckin Coffee"
+    assert "gemini-3-flash:" in called[0] and "gemini-2.5-flash:" in called[1]
+    assert categorizer.last_llm_error is None
+    assert categorizer._resolved_model == "gemini-3-flash"   # transient: not demoted
+
+def test_overload_walks_down_models_then_gives_up(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr(categorizer.time, "sleep", lambda s: None)
+    monkeypatch.setattr(categorizer, "_resolved_model", "gemini-3-flash")
+    called = []
+    def fake(req, timeout):
+        if req.full_url.endswith("/models?pageSize=1000"):
+            return _Resp(json.dumps(MODEL_LIST).encode())
+        called.append(req.full_url)
+        raise _overload(req.full_url)
+    monkeypatch.setattr(categorizer.urllib.request, "urlopen", fake)
+    assert llm_parse_receipt("x", CATS) is None
+    assert len(called) == categorizer.GEMINI_ATTEMPTS
+    models = [u.split("/models/")[1].split(":")[0] for u in called]
+    assert models == ["gemini-3-flash", "gemini-2.5-flash", "gemini-3.5-flash-preview"]
+    assert "HTTP 503" in categorizer.last_llm_error
+
+def test_timeout_falls_back_to_next_flash(monkeypatch):
+    monkeypatch.delenv("GEMINI_MODEL")
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr(categorizer.time, "sleep", lambda s: None)
+    monkeypatch.setattr(categorizer, "_resolved_model", "gemini-3-flash")
+    called = []
+    def fake(req, timeout):
+        url = req.full_url
+        if url.endswith("/models?pageSize=1000"):
+            return _Resp(json.dumps(MODEL_LIST).encode())
+        called.append(url)
+        if "gemini-3-flash:" in url:
+            raise TimeoutError("The read operation timed out")
+        return _gemini_reply(RECEIPT_OK)
+    monkeypatch.setattr(categorizer.urllib.request, "urlopen", fake)
+    assert llm_parse_receipt("x", CATS)["merchant"] == "Luckin Coffee"
+    assert len(called) == 2
+
+def test_pinned_model_retries_same_model(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")          # GEMINI_MODEL pinned by fixture
+    monkeypatch.setattr(categorizer.time, "sleep", lambda s: None)
+    called = []
+    def fake(req, timeout):
+        called.append(req.full_url)
+        if len(called) < 3:
+            raise _overload(req.full_url)
+        return _gemini_reply(RECEIPT_OK)
+    monkeypatch.setattr(categorizer.urllib.request, "urlopen", fake)
+    assert llm_parse_receipt("x", CATS)["merchant"] == "Luckin Coffee"
+    assert all("gemini-test-flash:" in u for u in called) and len(called) == 3
+
+def test_deadline_caps_total_time(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.setattr(categorizer.time, "sleep", lambda s: None)
+    clock = [0.0]
+    monkeypatch.setattr(categorizer.time, "monotonic", lambda: clock[0])
+    timeouts = []
+    def slow(req, timeout):
+        timeouts.append(timeout)
+        clock[0] += timeout                 # every attempt burns its full timeout
+        raise TimeoutError("The read operation timed out")
+    monkeypatch.setattr(categorizer.urllib.request, "urlopen", slow)
+    assert llm_parse_receipt("x", CATS) is None
+    assert sum(timeouts) <= categorizer.GEMINI_DEADLINE < 30
+    assert max(timeouts) <= categorizer.GEMINI_TIMEOUT
+    assert "TimeoutError" in categorizer.last_llm_error
 
 def test_error_message_is_readable():
     body = '{"error": {"code": 404, "message": "This model models/x is gone.",\n "status": "NOT_FOUND"}}'
