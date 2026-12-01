@@ -720,7 +720,7 @@ def ai_status():
                            last_error=categorizer.last_llm_error,
                            rule_count=rule_count, sample=SAMPLE_RECEIPT, test=test)
 
-RECATEGORISE_BUDGET_S = 6    # + one worst-case AI call (~22s) < gunicorn's 30s
+RECATEGORISE_BUDGET_S = 4    # + one worst-case AI call (GEMINI_DEADLINE 24s) < gunicorn's 30s
 
 @app.route("/recategorise", methods=["POST"])
 def recategorise():
