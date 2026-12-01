@@ -176,18 +176,33 @@ def test_overload_walks_down_models_then_gives_up(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "k")
     monkeypatch.setattr(categorizer.time, "sleep", lambda s: None)
     monkeypatch.setattr(categorizer, "_resolved_model", "gemini-3-flash")
-    called = []
+    called, listings = [], []
     def fake(req, timeout):
         if req.full_url.endswith("/models?pageSize=1000"):
+            listings.append(1)
             return _Resp(json.dumps(MODEL_LIST).encode())
         called.append(req.full_url)
         raise _overload(req.full_url)
     monkeypatch.setattr(categorizer.urllib.request, "urlopen", fake)
     assert llm_parse_receipt("x", CATS) is None
-    assert len(called) == categorizer.GEMINI_ATTEMPTS
+    assert len(called) == categorizer.GEMINI_ATTEMPTS == 5
     models = [u.split("/models/")[1].split(":")[0] for u in called]
-    assert models == ["gemini-3-flash", "gemini-2.5-flash", "gemini-3.5-flash-preview"]
+    # newest stable first, previews last, the -latest alias as last resort,
+    # then round again once everything has been tried
+    assert models == ["gemini-3-flash", "gemini-2.5-flash", "gemini-3.5-flash-preview",
+                      "gemini-flash-latest", "gemini-3-flash"]
+    assert len(listings) == 1                    # model list fetched once per call
     assert "HTTP 503" in categorizer.last_llm_error
+
+def test_backoff_grows_between_attempts(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "k")          # pinned by fixture
+    pauses = []
+    monkeypatch.setattr(categorizer.time, "sleep", pauses.append)
+    def boom(req, timeout):
+        raise _overload(req.full_url)
+    monkeypatch.setattr(categorizer.urllib.request, "urlopen", boom)
+    assert llm_parse_receipt("x", CATS) is None
+    assert pauses == [1, 2, 3, 4]
 
 def test_timeout_falls_back_to_next_flash(monkeypatch):
     monkeypatch.delenv("GEMINI_MODEL")
