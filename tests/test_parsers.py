@@ -231,6 +231,18 @@ def test_real_transferred_screen_with_crlf_and_ad():
     assert app.detect_source(text) == "TNG"
 
 
+def test_ad_text_does_not_leak_into_parsed_fields(monkeypatch):
+    seen = []
+    monkeypatch.setattr(app, "llm_parse_receipt", lambda text, cats: seen.append(text))
+    # No amount on the receipt itself: the ad's "RM150" must not become the amount,
+    # and an ad line must not be read as the remark.
+    text = "\n".join(["Transferred", "Receiver", "Remark", "Date & Time",
+                      "SIEW MING HUI", "Godzilla", "12/11/2026 23:35:22",
+                      "Ad Limited-Time Offer! Up to RM150 TNG eWallet Rebate.", "Done"])
+    p = app.parse_receipt(text, {})
+    assert p["amount"] in (None, 0)
+    assert all("Rebate" not in t and "RM150" not in t for t in seen)
+
 def test_transfer_remark_beats_person_rule(monkeypatch):
     monkeypatch.setattr(app, "llm_parse_receipt", lambda *a, **k: None)
     rules = {"ISABELLE CHANG": {"merchant": None, "category": "Entertainment"}}
