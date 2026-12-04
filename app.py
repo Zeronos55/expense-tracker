@@ -112,13 +112,17 @@ _TNG_TRANSFER_LAYOUT = [r"^\s*Transferred\s*$", r"^\s*Receiver\b", r"^\s*Remark\
 _CARD_LAYOUT = [r"\bVISA\b", r"\bMASTERCARD\b", r"\bAP\s+DATED\b", r"^\s*SALE\s+\S"]
 _DUITNOW     = r"DUIT\s*NOW"
 
+def strip_ads(text):
+    """Drop the banner ad shown under a receipt ("Ad Up to RM150 TNG eWallet
+    Rebate ...") so its amounts and brand words never leak into the parse."""
+    return re.split(r"^\s*Ad\s", text, maxsplit=1, flags=re.M)[0]
+
 def detect_source(text):
     """Which app/bank a receipt came from, or 'UNKNOWN'.
 
     Order matters: explicit brand words win, then app-specific layouts, then
     the generic DuitNow label (shared by every bank)."""
-    # Ads under the receipt ("Ad ... TNG eWallet Rebate ...") are not the receipt.
-    text = re.split(r"^\s*Ad\s", text, maxsplit=1, flags=re.M)[0]
+    text = strip_ads(text)
     if _hits(text, _TNG_BRAND): return 'TNG'
     if re.search(r"SHOPEE", text, re.I) and re.search(r"SHOPEE\s*PAY|SHOPEE\s+MARKETPLACE", text, re.I):
         return 'SHOPEE'
@@ -258,6 +262,7 @@ def parse_receipt(text, rules=None):
     win for every payment to them); if the remark gives nothing, the person's
     own rule applies. It never becomes a learned merchant rule (it's about this
     payment, not the person). Shop payments keep the shop's category."""
+    text = strip_ads(text)  # parsers, remark and the LLM must not see the ad
     source = detect_source(text)
     remark = remark_value(text)
     date, recipient, amount = PARSER_REGISTRY[source](text)
