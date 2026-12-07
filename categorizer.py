@@ -229,7 +229,7 @@ log = logging.getLogger(__name__)
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_TIMEOUT = 12     # per attempt; free-tier Flash can be slow under load
 GEMINI_DEADLINE = 24    # whole call incl. retries: stays inside gunicorn's 30s
-GEMINI_ATTEMPTS = 3
+GEMINI_ATTEMPTS = 5     # overload often hits every new Flash at once: go deeper
 last_llm_error = None   # shown on /ai-status so failures aren't silent
 
 
@@ -276,26 +276,30 @@ def gemini_model():
     return _resolved_model
 
 
-def _after_overload(model, overloaded, deadline):
+def _after_overload(model, overloaded, deadline, pool, attempt):
     """Model to use for the next attempt after 429/5xx/timeout on `model`.
 
-    Overload is per model, so move to the next-best Flash model the key can
-    use. With GEMINI_MODEL pinned (or nothing else left) retry the same one
-    after a short pause."""
+    Moves down the Flash models the key can use (`pool`, fetched once per
+    call, the -latest alias last), after a growing pause because overload
+    usually hits several models at once. With GEMINI_MODEL pinned it retries
+    the same model; when every model has been tried it starts over."""
     overloaded.add(model)
-    if not os.environ.get("GEMINI_MODEL"):
+    time.sleep(max(0, min(attempt, deadline - time.monotonic() - 3)))
+    if os.environ.get("GEMINI_MODEL"):
+        return model
+    if not pool:
         list_timeout = min(5, deadline - time.monotonic() - 1)
         if list_timeout >= 1:
             try:
-                for name in list_flash_models(timeout=list_timeout):
-                    if name not in overloaded:
-                        return name
+                pool.extend(list_flash_models(timeout=list_timeout))
             except Exception as e:
                 log.warning("Listing Gemini models failed: %s", e)
-        if GEMINI_FALLBACK_MODEL not in overloaded:
-            return GEMINI_FALLBACK_MODEL
-    time.sleep(max(0, min(2, deadline - time.monotonic() - GEMINI_TIMEOUT)))
-    return model
+        pool.append(GEMINI_FALLBACK_MODEL)
+    for name in pool:
+        if name not in overloaded:
+            return name
+    overloaded.clear()          # all tried: go round again
+    return pool[0]
 
 
 def _gemini_json(prompt, schema):
@@ -314,7 +318,7 @@ def _gemini_json(prompt, schema):
     config = {"responseMimeType": "application/json", "responseSchema": schema,
               "thinkingConfig": {"thinkingBudget": 0}}
     deadline = time.monotonic() + GEMINI_DEADLINE
-    model, overloaded = gemini_model(), set()
+    model, overloaded, pool = gemini_model(), set(), []
     for attempt in range(1, GEMINI_ATTEMPTS + 1):
         timeout = min(GEMINI_TIMEOUT, deadline - time.monotonic())
         if timeout < 1:
@@ -337,7 +341,7 @@ def _gemini_json(prompt, schema):
             if more:
                 if e.code == 429 or e.code >= 500:
                     log.info("Gemini %s on %s, trying another", e.code, model)
-                    model = _after_overload(model, overloaded, deadline)
+                    model = _after_overload(model, overloaded, deadline, pool, attempt)
                     continue
                 if e.code == 404 and not os.environ.get("GEMINI_MODEL"):
                     _retired_models.add(model)   # retired: pick another
@@ -351,7 +355,7 @@ def _gemini_json(prompt, schema):
             last_llm_error = f"{type(e).__name__}: {e}"
             if more:
                 log.info("Gemini timed out/unreachable on %s, trying another", model)
-                model = _after_overload(model, overloaded, deadline)
+                model = _after_overload(model, overloaded, deadline, pool, attempt)
                 continue
         except Exception as e:
             last_llm_error = f"{type(e).__name__}: {e}"
